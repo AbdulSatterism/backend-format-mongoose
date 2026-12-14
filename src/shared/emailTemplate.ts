@@ -1,12 +1,20 @@
-import { ICreateAccount, IResetPassword } from '../types/emailTamplate';
+import type { EmailMessage } from './email';
 
-const createAccount = (values: ICreateAccount) => {
+const escapeHtml = (value: string) =>
+  value.replace(/[&<>"']/g, char => `&#${char.charCodeAt(0)};`);
+
+const createAccount = (values: {
+  name?: string;
+  email: string;
+  otp: string;
+  minutes: number;
+}): EmailMessage => {
   const data = {
     to: values.email,
     subject: 'Verify your account',
     html: `<body style="font-family: Arial, sans-serif; background-color: #f9f9f9; margin: 0; padding: 20px;">
     <div style="max-width: 600px; margin: 0 auto; padding: 30px; background-color: #fff; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.05);">
-        <h2 style="color: #333; font-size: 20px; margin-bottom: 10px;">Hi ${values.name},</h2>
+        <h2 style="color: #333; font-size: 20px; margin-bottom: 10px;">Hi ${escapeHtml(values.name || 'there')},</h2>
         
         <p style="color: #666; font-size: 16px; line-height: 1.5; margin-bottom: 25px;">
             Your single use verification code is:
@@ -17,7 +25,7 @@ const createAccount = (values: ICreateAccount) => {
         </div>
         
         <p style="color: #777; font-size: 14px; line-height: 1.5; margin-bottom: 15px;">
-            This code is valid for 20 minutes.
+            This code is valid for ${values.minutes} minutes.
         </p>
         
         <div style="border-top: 1px solid #eee; margin-top: 30px; padding-top: 20px;">
@@ -31,7 +39,11 @@ const createAccount = (values: ICreateAccount) => {
   return data;
 };
 
-const resetPassword = (values: IResetPassword) => {
+const resetPassword = (values: {
+  email: string;
+  otp: string;
+  minutes: number;
+}): EmailMessage => {
   const data = {
     to: values.email,
     subject: 'Reset your password',
@@ -40,7 +52,7 @@ const resetPassword = (values: IResetPassword) => {
         <div style="text-align: center;">
             <p style="color: #555; font-size: 16px; line-height: 1.5; margin-bottom: 20px;">Your single use code is:</p>
             <div style="background-color: #FB9400; width: 120px; padding: 10px; text-align: center; border-radius: 8px; color: #fff; font-size: 25px; letter-spacing: 2px; margin: 20px auto;">${values.otp}</div>
-            <p style="color: #555; font-size: 16px; line-height: 1.5; margin-bottom: 20px;">This code is valid for 20 minutes.</p>
+            <p style="color: #555; font-size: 16px; line-height: 1.5; margin-bottom: 20px;">This code is valid for ${values.minutes} minutes.</p>
             <p style="color: #555; font-size: 16px; line-height: 1.5; margin-bottom: 20px;">If you didn't request this code, you can safely ignore this email. Someone else might have typed your email address by mistake.</p>
         </div>
     </div>

@@ -1,76 +1,40 @@
-/* eslint-disable @typescript-eslint/ban-ts-comment */
-/* eslint-disable @typescript-eslint/no-explicit-any */
-/* eslint-disable no-undef */
-import chalk from 'chalk';
-import mongoose from 'mongoose';
-import { Server } from 'socket.io';
-import app from './app';
+import { createServer } from 'http';
 import config from './config';
-import { socketHelper } from './helpers/socketHelper';
-import { errorLogger, logger } from './shared/logger';
-import seedAdmin from './DB';
-import { initSubscriptionMonitoring } from './app/modules/subscription/reactive';
+import { handleLifecycle } from './infra/lifecycle';
+import { closeMongo, connectMongo } from './infra/mongo';
+import { closeRabbit, connectRabbit } from './infra/rabbitmq';
+import { closeRedis, connectRedis } from './infra/redis';
+import { closeSocket, startSocket } from './infra/socket';
+import { logger } from './shared/logger';
 
-//uncaught exception
-process.on('uncaughtException', error => {
-  errorLogger.error('UnhandleException Detected', error);
-  process.exit(1);
+const server = createServer();
+
+// Longer than a typical proxy's 60s, so the proxy never reuses a dead socket.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
+
+handleLifecycle(async () => {
+  // closeSocket() also closes the HTTP server once it is attached to it.
+  const drained = new Promise(resolve => server.close(resolve));
+  await closeSocket();
+  server.closeIdleConnections();
+  await drained;
+  await closeRabbit();
+  await Promise.all([closeRedis(), closeMongo()]);
 });
 
-let server: any;
-async function main() {
-  try {
-    await mongoose.connect(config.database_url as string);
-    logger.info(chalk.green('🚀 Database connected successfully'));
+const main = async () => {
+  await Promise.all([connectMongo(), connectRedis(), connectRabbit()]);
+  // Loaded only now, because the rate limiters query Redis when imported.
+  const { default: app } = await import('./app');
+  server.on('request', app);
+  await startSocket(server);
+  server.listen(config.port, config.host, () =>
+    logger.info(`API listening on ${config.host}:${config.port}`),
+  );
+};
 
-    const port =
-      typeof config.port === 'number' ? config.port : Number(config.port);
-
-    server = app.listen(port, '0.0.0.0' as string, () => {
-      logger.info(
-        chalk.yellow(`♻️  Application listening on port:${config.port}`),
-      );
-    });
-
-    //seed admin user
-    await seedAdmin();
-
-    //socket
-    const io = new Server(server, {
-      pingTimeout: 60000,
-      cors: {
-        origin: '*',
-      },
-    });
-    socketHelper.socket(io);
-    //@ts-ignore
-    global.io = io;
-
-    // Initialize subscription monitoring for auto-renewal safety net
-    initSubscriptionMonitoring();
-  } catch (error) {
-    errorLogger.error(chalk.red('🤢 Failed to connect Database'));
-  }
-
-  //handle unhandleRejection
-  process.on('unhandledRejection', error => {
-    if (server) {
-      server.close(() => {
-        errorLogger.error('UnhandleRejection Detected', error);
-        process.exit(1);
-      });
-    } else {
-      process.exit(1);
-    }
-  });
-}
-
-main();
-
-//SIGTERM
-process.on('SIGTERM', () => {
-  logger.info('SIGTERM IS RECEIVE');
-  if (server) {
-    server.close();
-  }
+main().catch(err => {
+  logger.fatal({ err }, 'Startup failed');
+  process.exit(1);
 });

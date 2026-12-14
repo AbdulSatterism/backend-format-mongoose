@@ -1,3 +1,6 @@
+> **Outdated.** This describes the code before the Redis/RabbitMQ rework, and some
+> files and behaviour named here no longer exist. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
 # Subscription System - Complete Guide
 
 ## 📋 Overview

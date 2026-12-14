@@ -1,6 +1,6 @@
 # Backend Format Mongoose - REST API Documentation
 
-A robust and scalable backend application built with Express.js, TypeScript, MongoDB, and Mongoose. This application provides authentication, user management, and social login capabilities.
+A robust and scalable backend application built with Express.js, TypeScript, MongoDB, and Mongoose. It provides authentication, user management, social login and Stripe subscriptions, with Redis, RabbitMQ and Docker. Design and rules for new code: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ---
 
@@ -28,55 +28,67 @@ A robust and scalable backend application built with Express.js, TypeScript, Mon
 - 🛡️ Comprehensive error handling
 - ✅ Request validation with Zod
 - 📊 Query builder for filtering and pagination
-- 🔄 Refresh token mechanism
+- 🔄 Rotating refresh tokens and sessions that can be revoked (Redis)
+- 🚦 Distributed rate limiting (Redis)
+- 📨 Background jobs with retries and dead-letter queues (RabbitMQ)
+- 💳 Stripe subscriptions
+- 🐳 Docker Compose stack
 
 ---
 
 ## 🛠 Tech Stack
 
-- **Runtime:** Node.js
-- **Framework:** Express.js
+- **Runtime:** Node.js 22.12+ (the Docker image uses 26 LTS)
+- **Framework:** Express 5
 - **Language:** TypeScript
 - **Database:** MongoDB with Mongoose
 - **Authentication:** JWT (JSON Web Tokens)
 - **Validation:** Zod
 - **File Upload:** Multer
 - **Email Service:** Nodemailer
-- **Logging:** Winston & Morgan
+- **Cache, sessions, rate limits:** Redis
+- **Queue:** RabbitMQ
+- **Logging:** Pino (JSON)
+- **Tests:** Vitest & Supertest
 
 ---
 
 ## 🚀 Getting Started
 
-### Prerequisites
-
-- Node.js (v14 or higher)
-- MongoDB
-- npm or yarn
-
-### Installation
+### Configure
 
 ```bash
-# Clone the repository
-git clone <repository-url>
-
-# Navigate to project directory
-cd backend-format-mongoose
-
-# Install dependencies
 npm install
+cp .env.example .env   # then replace the placeholder values
+```
 
-# Set up environment variables
-# Create a .env file and configure required variables
+### Develop (databases in Docker, app on your machine)
 
-# Run development server
-npm run dev
+```bash
+npm run infra:up       # MongoDB, Redis, RabbitMQ (UI: http://localhost:15672)
+npm run db:setup       # indexes and the first admin
+npm run dev            # API
+npm run dev:worker     # second terminal: emails and Stripe events
+```
 
-# Build for production
-npm run build
+Without the worker, no emails are sent. If a port is already in use, change
+`REDIS_PORT` (or the others) **and** the matching URL in `.env`.
 
-# Start production server
-npm start
+### Run everything in Docker
+
+```bash
+docker compose up -d --build
+docker compose logs -f api worker
+```
+
+This uses the MongoDB container, not the `DATABASE_URL` in your `.env`.
+
+### Check
+
+```bash
+docker compose -f compose.test.yaml up -d --wait   # disposable test databases
+npm test
+npm run lint && npm run typecheck
 ```
 
 ---
@@ -100,16 +112,18 @@ Base URL: `http://localhost:YOUR_PORT`
 ```json
 {
   "email": "user@example.com",
-  "password": "password123"
+  "password": "password123",
+  "name": "User Name"
 }
 ```
+
+`password`: at least 8 characters. `name` is optional.
 
 **Success Response (200 OK):**
 
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Please check your email to verify your account."
 }
 ```
@@ -120,7 +134,9 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/verify-email`
 
-**Description:** Verify user email with OTP code sent during registration.
+**Description:** Check the 6-digit code from an email. After registration it logs the user in (response below). After `forgot-password` it returns only `{ "reset_token": "..." }`, for use with `reset-password`.
+
+Codes are valid for 10 minutes. After 10 wrong attempts, that client is blocked for an hour.
 
 **Request Body:**
 
@@ -161,7 +177,7 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/resend-otp`
 
-**Description:** Resend verification OTP to user's email.
+**Description:** Resend the registration code. Limited to one email per minute and 5 per hour. The answer is the same whether or not the account exists.
 
 **Request Body:**
 
@@ -176,9 +192,7 @@ Base URL: `http://localhost:YOUR_PORT`
 ```json
 {
   "success": true,
-  "status_code": 200,
-  "message": "Generate OTP and send successfully",
-  "data": null
+  "message": "If this email is waiting for verification, we sent a code to it"
 }
 ```
 
@@ -188,7 +202,7 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/login`
 
-**Description:** Login with email and password.
+**Description:** Login with email and password. The email must be verified (otherwise 403).
 
 **Request Body:**
 
@@ -231,7 +245,7 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/google-login`
 
-**Description:** Authenticate using Google OAuth.
+**Description:** Log in with a Google **ID token**, which the server verifies. Requires `GOOGLE_CLIENT_IDS`.
 
 **Request Body:**
 
@@ -246,7 +260,6 @@ Base URL: `http://localhost:YOUR_PORT`
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "User login successfully",
   "data": {
     "access_token": "jwt_token",
@@ -268,7 +281,7 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/facebook-login`
 
-**Description:** Authenticate using Facebook OAuth.
+**Description:** Authenticate using Facebook OAuth. Requires `FACEBOOK_APP_ID` and `FACEBOOK_APP_SECRET`. Facebook does not vouch for emails, so the first login returns 403 and sends a code; confirm it with `verify-email`.
 
 **Request Body:**
 
@@ -283,7 +296,6 @@ Base URL: `http://localhost:YOUR_PORT`
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "User login successfully",
   "data": {
     "access_token": "jwt_token",
@@ -305,7 +317,7 @@ Base URL: `http://localhost:YOUR_PORT`
 
 **Endpoint:** `POST /api/v1/auth/apple-login`
 
-**Description:** Authenticate using Apple Sign-In.
+**Description:** Authenticate using Apple Sign-In. Requires `APPLE_CLIENT_IDS`.
 
 **Request Body:**
 
@@ -320,7 +332,6 @@ Base URL: `http://localhost:YOUR_PORT`
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "User login successfully via Apple",
   "data": {
     "access_token": "jwt_token",
@@ -338,61 +349,34 @@ Base URL: `http://localhost:YOUR_PORT`
 
 ---
 
-### 8. Refresh Access Token
+### 8. Refresh Tokens
 
-**Endpoint:** `POST /api/v1/auth/refresh-token`
+**Endpoint:** `POST /api/v1/auth/refresh-token` (alias: `/access-token`)
 
-**Description:** Generate a new access token using refresh token.
+**Description:** Get a new access token **and a new refresh token**. Each refresh token works once, so store the new one. Reusing an old one ends the session.
 
-**Request Body:**
-
-```json
-{
-  "token": "refresh_token_here"
-}
-```
+**Request Body:** `{ "token": "refresh_token_here" }`, or an empty body to use the HTTP-only cookie.
 
 **Success Response (200 OK):**
 
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Generate Access Token successfully",
   "data": {
-    "access_token": "new_jwt_access_token"
+    "access_token": "new_jwt_access_token",
+    "refresh_token": "new_jwt_refresh_token"
   }
 }
 ```
 
 ---
 
-### 9. Access Token (from Cookie)
+### 9. Logout
 
-**Endpoint:** `POST /api/v1/auth/access-token`
+**Endpoints:** `POST /api/v1/auth/logout` (this device), `POST /api/v1/auth/logout-all` (all devices)
 
-**Description:** Get new access token from refresh token stored in cookie.
-
-**Headers:**
-
-```
-Authorization: Bearer <access_token>
-```
-
-**Success Response (200 OK):**
-
-```json
-{
-  "success": true,
-  "status_code": 200,
-  "message": "new token provided",
-  "data": {
-    "access_token": "new_jwt_access_token"
-  }
-}
-```
-
-**Authentication Required:** Yes (USER, ADMIN)
+**Headers:** `Authorization: Bearer <access_token>`
 
 ---
 
@@ -415,9 +399,7 @@ Authorization: Bearer <access_token>
 ```json
 {
   "success": true,
-  "status_code": 200,
-  "message": "Please check your email, we send a OTP!",
-  "data": null
+  "message": "If an account exists for this email, we sent a code to it"
 }
 ```
 
@@ -427,12 +409,12 @@ Authorization: Bearer <access_token>
 
 **Endpoint:** `POST /api/v1/auth/reset-password`
 
-**Description:** Reset password using OTP token.
+**Description:** Set a new password with the `reset_token` from `verify-email`. Logs out all devices.
 
 **Headers:**
 
 ```
-Authorization: Bearer <otp_token_from_email>
+Authorization: Bearer <reset_token>
 ```
 
 **Request Body:**
@@ -448,7 +430,6 @@ Authorization: Bearer <otp_token_from_email>
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Password reset successfully",
   "data": null
 }
@@ -460,7 +441,7 @@ Authorization: Bearer <otp_token_from_email>
 
 **Endpoint:** `POST /api/v1/auth/change-password`
 
-**Description:** Change password for authenticated user.
+**Description:** Change password for authenticated user. Logs out all other devices.
 
 **Headers:**
 
@@ -482,7 +463,6 @@ Authorization: Bearer <access_token>
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Password changed successfully"
 }
 ```
@@ -495,7 +475,7 @@ Authorization: Bearer <access_token>
 
 **Endpoint:** `DELETE /api/v1/auth/delete-account`
 
-**Description:** Delete user account (soft delete).
+**Description:** Permanently delete the account. Also deletes the Stripe customer, which cancels any subscription immediately.
 
 **Headers:**
 
@@ -508,7 +488,6 @@ Authorization: Bearer <access_token>
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Account Deleted successfully",
   "data": null
 }
@@ -537,7 +516,6 @@ Authorization: Bearer <access_token>
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Profile data retrieved successfully",
   "data": {
     "_id": "user_id",
@@ -573,8 +551,10 @@ Content-Type: multipart/form-data
 **Request Body (Form Data):**
 
 ```
-name: "Updated Name"
-image: <image_file> (optional, max 50MB)
+name: "Updated Name"          (optional)
+phone: "+8801700000000"       (optional)
+gender: MALE | FEMALE | OTHERS (optional)
+image: <image_file>           (optional, max 10MB, stored as WebP)
 ```
 
 **Success Response (200 OK):**
@@ -582,14 +562,13 @@ image: <image_file> (optional, max 50MB)
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Profile updated successfully",
   "data": {
     "_id": "user_id",
     "name": "Updated Name",
     "email": "user@example.com",
     "role": "USER",
-    "image": "uploads/images/filename.jpg",
+    "image": "/images/3f0c9a52-....webp",
     "verified": true
   }
 }
@@ -614,9 +593,9 @@ Authorization: Bearer <admin_access_token>
 **Query Parameters:**
 
 - `page` (optional): Page number (default: 1)
-- `limit` (optional): Items per page (default: 10)
+- `limit` (optional): Items per page (default: 10, max: 100)
 - `searchTerm` (optional): Search by name or email
-- `sortBy` (optional): Sort field (e.g., created_at, name)
+- `sortBy` (optional): created_at, name or email
 - `sortOrder` (optional): asc or desc
 
 **Example Request:**
@@ -630,7 +609,6 @@ GET /api/v1/user/all-user?page=1&limit=10&sortBy=created_at&sortOrder=desc
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "all user retrieved successfully",
   "meta": {
     "page": 1,
@@ -690,7 +668,6 @@ GET /api/v1/user/get-single-user/507f1f77bcf86cd799439011
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "User retrived successfully",
   "data": {
     "_id": "507f1f77bcf86cd799439011",
@@ -714,7 +691,7 @@ GET /api/v1/user/get-single-user/507f1f77bcf86cd799439011
 
 **Endpoint:** `GET /api/v1/user/user-search`
 
-**Description:** Search for users by phone number.
+**Description:** Find users by their exact phone number. Returns public fields only.
 
 **Headers:**
 
@@ -737,15 +714,11 @@ GET /api/v1/user/user-search?searchTerm=1234567890
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "get user by searching phone number",
   "data": [
     {
       "_id": "user_id",
       "name": "User Name",
-      "email": "user@example.com",
-      "phone": "1234567890",
-      "role": "USER",
       "image": "image_url"
     }
   ]
@@ -765,7 +738,6 @@ All API responses follow a consistent format:
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Operation successful message",
   "data": {} // or [] or null
 }
@@ -776,7 +748,6 @@ All API responses follow a consistent format:
 ```json
 {
   "success": true,
-  "status_code": 200,
   "message": "Data retrieved successfully",
   "meta": {
     "page": 1,
@@ -797,14 +768,14 @@ All API responses follow a consistent format:
 ```json
 {
   "success": false,
-  "status_code": 400,
   "message": "Error message",
-  "errorMessages": [
+  "errorSources": [
     {
       "path": "field_name",
       "message": "Detailed error message"
     }
-  ]
+  ],
+  "request_id": "use this to find the request in the logs"
 }
 ```
 
@@ -817,7 +788,7 @@ All API responses follow a consistent format:
 | 403         | Forbidden - Insufficient permissions                    |
 | 404         | Not Found - Resource doesn't exist                      |
 | 409         | Conflict - Duplicate entry (e.g., email already exists) |
-| 422         | Unprocessable Entity - Validation error                 |
+| 429         | Too Many Requests - Rate limit reached                  |
 | 500         | Internal Server Error - Server-side error               |
 
 ### Example Error Responses
@@ -827,16 +798,15 @@ All API responses follow a consistent format:
 ```json
 {
   "success": false,
-  "status_code": 400,
   "message": "Validation Error",
-  "errorMessages": [
+  "errorSources": [
     {
       "path": "email",
       "message": "Invalid email address"
     },
     {
       "path": "password",
-      "message": "Password must have at least 4 characters"
+      "message": "Password must have at least 8 characters"
     }
   ]
 }
@@ -847,9 +817,8 @@ All API responses follow a consistent format:
 ```json
 {
   "success": false,
-  "status_code": 401,
   "message": "Unauthorized access",
-  "errorMessages": [
+  "errorSources": [
     {
       "path": "",
       "message": "You are not authorized to access this resource"
@@ -863,9 +832,8 @@ All API responses follow a consistent format:
 ```json
 {
   "success": false,
-  "status_code": 409,
   "message": "Email already exists!",
-  "errorMessages": [
+  "errorSources": [
     {
       "path": "email",
       "message": "This email is already registered"
@@ -893,11 +861,11 @@ Authorization: Bearer <your_access_token>
 
 ## 📝 Notes
 
-1. **OTP Expiration**: OTP codes expire after a certain period (configured in environment variables)
+1. **OTP Expiration**: OTP codes expire after 10 minutes
 2. **Refresh Token**: Stored in HTTP-only cookies for security
-3. **File Uploads**: Images are stored in `uploads/images/` directory
-4. **Soft Delete**: User accounts are soft-deleted (is_deleted flag) rather than permanently removed
-5. **Email Service**: Requires SMTP configuration in environment variables
+3. **File Uploads**: Images are stored in `uploads/images/` and served from `/images/...`
+4. **Stripe webhook**: `POST /api/v1/subscriptions/webhook` (or the older `/subscription`)
+5. **Email Service**: Requires SMTP configuration and a running worker
 
 ---
 

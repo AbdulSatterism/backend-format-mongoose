@@ -1,0 +1,128 @@
+# Full stack: docker compose up -d --build
+# Only the API port is published. The databases are reachable only from inside.
+# Put a TLS reverse proxy (or a load balancer) in front of the API.
+
+x-app: &app
+  build: .
+  image: backend-format-mongoose:${IMAGE_TAG:-latest}
+  env_file: ${ENV_FILE:-.env}
+  environment: &app-env
+    NODE_ENV: production
+    HOST: 0.0.0.0
+    PORT: "5000"
+    DATABASE_URL: mongodb://root:${MONGO_PASSWORD:?set MONGO_PASSWORD}@mongo:27017/app?authSource=admin
+    REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379
+    RABBITMQ_URL: amqp://app:${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD}@rabbitmq:5672
+  init: true
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 512m
+  pids_limit: 200
+  stop_grace_period: 30s
+  networks: [edge, data]
+  logging: &logging
+    driver: json-file
+    options: { max-size: 10m, max-file: "5" }
+
+services:
+  # Runs once per deployment: creates indexes and the first admin, then exits.
+  setup:
+    <<: *app
+    command: ["node", "dist/setup.js"]
+    restart: "no"
+    depends_on:
+      mongo: { condition: service_healthy }
+
+  api:
+    <<: *app
+    restart: unless-stopped
+    ports: ["${API_PORT:-5000}:5000"]
+    volumes: [uploads:/app/uploads]
+    depends_on: &app-depends
+      setup: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5000/health/ready').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    <<: *app
+    command: ["node", "dist/worker.js"]
+    restart: unless-stopped
+    depends_on: *app-depends
+
+  mongo:
+    image: mongo:8.0.40-noble
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD}
+    volumes: [mongo:/data/db]
+    networks: [data]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok || quit(1)"]
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 30s
+
+  redis:
+    image: redis:8.12.2-trixie
+    restart: unless-stopped
+    # Persisted (AOF), because sessions live here. noeviction, because silently
+    # evicting a session or a rate-limit counter would be a security bug.
+    command: >-
+      redis-server --requirepass ${REDIS_PASSWORD}
+      --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    volumes: [redis:/data]
+    networks: [data]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:4.4.1-management
+    restart: unless-stopped
+    hostname: rabbitmq # data is stored per node name, so it must not change
+    environment:
+      RABBITMQ_DEFAULT_USER: app
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    volumes: [rabbitmq:/var/lib/rabbitmq]
+    networks: [data]
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "rabbitmq-diagnostics -q check_running && rabbitmq-diagnostics -q check_port_connectivity"]
+      interval: 15s
+      timeout: 15s
+      retries: 6
+      start_period: 40s
+
+networks:
+  edge:
+  data:
+    internal: true # no route to or from the outside
+
+volumes:
+  mongo:
+  redis:
+  rabbitmq:
+  uploads:

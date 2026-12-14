@@ -1,131 +1,67 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import bcrypt from 'bcrypt';
 import { model, Schema } from 'mongoose';
-import { StatusCodes } from 'http-status-codes';
 import config from '../../../config';
-import { IUser, UserModal } from './user.interface';
-
-import AppError from '../../errors/AppError';
+import { USER_ROLES } from '../../../enums/user';
 import { subscriptionSchema } from '../subscription/subscription.interface';
+import type { IUser } from './user.interface';
 
-const userSchema = new Schema<IUser, UserModal>(
+const userSchema = new Schema<IUser>(
   {
-    name: {
-      type: String,
-      required: false,
-      default: '',
-    },
-    email: {
-      type: String,
-      required: false,
-      lowercase: true,
-    },
-    password: {
-      type: String,
-      required: false,
-      select: 0,
-    },
+    name: { type: String, default: '', trim: true },
+    email: { type: String, required: true, lowercase: true, trim: true },
+    password: { type: String, select: false },
+    phone: { type: String, trim: true },
     google_id: { type: String },
     facebook_id: { type: String },
     apple_id: { type: String },
-
     role: {
       type: String,
-      default: 'USER',
+      enum: Object.values(USER_ROLES),
+      default: USER_ROLES.USER,
     },
-    image: {
-      type: String,
-      default: '',
-    },
-    gender: {
-      type: String,
-      required: false,
-      enum: ['MALE', 'FEMALE', 'OTHERS'],
-    },
+    image: { type: String, default: '' },
+    gender: { type: String, enum: ['MALE', 'FEMALE', 'OTHERS'] },
+    is_deleted: { type: Boolean, default: false },
+    verified: { type: Boolean, default: false },
 
-    is_deleted: {
-      type: Boolean,
-      default: false,
-    },
-    verified: {
-      type: Boolean,
-      default: false,
-    },
-
-    authentication: {
-      type: {
-        is_reset_password: { type: Boolean, default: false },
-        one_time_code: { type: Number, default: null },
-        expire_at: { type: Date, default: null },
+    // Saved as soon as we create a Stripe customer, before any subscription.
+    stripe_customer_id: { type: String },
+    subscription: { type: subscriptionSchema, default: null },
+  },
+  {
+    timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' },
+    toJSON: {
+      // `select: false` does not apply to documents that loaded or set it.
+      transform: (_doc, ret) => {
+        delete ret.password;
+        return ret;
       },
-      select: 0,
-    },
-
-    // Persisted as soon as we create a Stripe customer (before any subscription).
-    stripe_customer_id: {
-      type: String,
-      index: true,
-    },
-
-    // Single source of truth for the embedded subscription shape.
-    subscription: {
-      type: subscriptionSchema,
-      default: null,
     },
   },
-  { timestamps: { createdAt: 'created_at', updatedAt: 'updated_at' } },
 );
 
-/* ----------------------------- indexes ----------------------------------- */
-// NOTE: stripe_customer_id is already indexed inline above, and Mongoose would
-// warn on a duplicate — so we only add the two that aren't declared elsewhere.
-userSchema.index({ 'subscription.isActive': 1 });
-userSchema.index({ 'subscription.stripeSubscriptionId': 1 });
-userSchema.index({ 'subscription.stripeCustomerId': 1 });
-// Used by the reconciliation monitor.
-userSchema.index({
-  'subscription.currentPeriodEnd': 1,
-  'subscription.isActive': 1,
-});
+/* --------------------------------- indexes -------------------------------- */
 
-/* ----------------------------- statics ----------------------------------- */
-userSchema.statics.isExistUserById = async (id: string) => {
-  return User.findById(id);
-};
+userSchema.index({ email: 1 }, { unique: true });
+// Unique among the users that have the field; the others are not indexed.
+for (const field of ['google_id', 'facebook_id', 'apple_id']) {
+  userSchema.index(
+    { [field]: 1 },
+    { unique: true, partialFilterExpression: { [field]: { $type: 'string' } } },
+  );
+}
+userSchema.index({ phone: 1 }, { sparse: true });
+userSchema.index({ created_at: -1, _id: -1 }); // admin list
+userSchema.index({ stripe_customer_id: 1 }, { sparse: true });
+userSchema.index({ 'subscription.status': 1 }); // reconciliation job
 
-userSchema.statics.isExistUserByEmail = async (email: string) => {
-  return User.findOne({ email });
-};
+/* ---------------------------------- hooks --------------------------------- */
 
-userSchema.statics.isAccountCreated = async (id: string) => {
-  const user: any = await User.findById(id);
-  // Guarded with optional chaining so a missing field can't crash the call.
-  // (`accountInformation` is not a field on this schema — confirm what this
-  // should actually return for your app.)
-  return user?.accountInformation?.status;
-};
-
-userSchema.statics.isMatchPassword = async (
-  password: string,
-  hashPassword: string,
-): Promise<boolean> => {
-  return bcrypt.compare(password, hashPassword);
-};
-
+// Only runs on save()/create(). Never set a password through an update query.
 userSchema.pre('save', async function () {
-  if (this.isModified('email')) {
-    const isExist = await User.findOne({ email: this.email });
-    if (isExist && String(isExist._id) !== String(this._id)) {
-      throw new AppError(StatusCodes.BAD_REQUEST, 'Email already used');
-    }
-  }
-
-  if (this.isModified('password')) {
-    this.password = await bcrypt.hash(
-      this.password,
-      Number(config.bcrypt_salt_rounds),
-    );
+  if (this.password && this.isModified('password')) {
+    this.password = await bcrypt.hash(this.password, config.bcrypt_salt_rounds);
   }
 });
 
-export const User = model<IUser, UserModal>('User', userSchema);
+export const User = model<IUser>('User', userSchema);

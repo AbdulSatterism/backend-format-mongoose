@@ -1,25 +1,16 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-
+import type { mongo } from 'mongoose';
 import { TErrorSource, TGenericErrorResponse } from '../interface';
 
-const handleDuplicateError = (err: any): TGenericErrorResponse => {
-  const match = err.message.match(/"([^"]*)"/);
-  const extractMessage = match && match[1];
+/** MongoDB E11000: a unique index rejected the write. */
+const handleDuplicateError = (
+  err: mongo.MongoServerError,
+): TGenericErrorResponse => {
+  const fields = Object.keys(err.keyPattern ?? {});
+  const errorSources: TErrorSource = (fields.length ? fields : ['']).map(
+    path => ({ path, message: `${path || 'Value'} already exists` }),
+  );
 
-  const errorSources: TErrorSource = [
-    {
-      path: '',
-      message: `${extractMessage} is already exists`,
-    },
-  ];
-
-  const status_code = 400;
-
-  return {
-    status_code,
-    message: 'validation error',
-    errorSources,
-  };
+  return { status_code: 409, message: errorSources[0].message, errorSources };
 };
 
 export default handleDuplicateError;

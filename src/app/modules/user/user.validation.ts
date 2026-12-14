@@ -1,22 +1,44 @@
+import { isValidObjectId } from 'mongoose';
 import { z } from 'zod';
+import { listQuerySchema } from '../../builder/paginate';
+import { emailField, newPasswordField } from '../auth/auth.validation';
 
-const createUserSchema = z.object({
+const phone = z
+  .string()
+  .trim()
+  .regex(/^\+?\d{6,15}$/, 'Invalid phone number');
+
+const createUser = z.object({
   body: z.object({
-    email: z.string().email('Invalid email address'),
-    password: z
-      .string()
-      .min(4, 'Password must have at least 4 characters')
-      .max(32, 'Password must have at most 32 characters'),
+    email: emailField,
+    password: newPasswordField,
+    name: z.string().trim().max(100).optional(),
   }),
 });
 
-const updateUserProfileSchema = z.object({
+/** Lists every field a user may change. Anything else is stripped. */
+const updateProfile = z.object({
   body: z.object({
-    name: z.string().optional(),
+    name: z.string().trim().min(1).max(100).optional(),
+    phone: phone.optional(),
+    gender: z.enum(['MALE', 'FEMALE', 'OTHERS']).optional(),
   }),
 });
+
+const listUsers = z.object({
+  query: listQuerySchema(['created_at', 'name', 'email']),
+});
+
+const userId = z.object({
+  params: z.object({ id: z.string().refine(isValidObjectId, 'Invalid id') }),
+});
+
+const searchByPhone = z.object({ query: z.object({ searchTerm: phone }) });
 
 export const UserValidation = {
-  createUserSchema,
-  updateUserProfileSchema,
+  createUser,
+  updateProfile,
+  listUsers,
+  userId,
+  searchByPhone,
 };

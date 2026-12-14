@@ -1,191 +1,123 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-/* eslint-disable no-undef */
-import type { Express } from 'express';
+import { RequestHandler } from 'express';
+import { fileTypeFromBuffer } from 'file-type';
 import statusCodes from 'http-status-codes';
-import multer, { FileFilterCallback } from 'multer';
-import path from 'path';
-import fs from 'fs/promises';
-import fsSync from 'fs';
-import catchAsync from '../../shared/catchAsync';
-import { errorLogger, logger } from '../../shared/logger';
+import multer from 'multer';
+import { promisify } from 'util';
+import { saveImage } from '../../shared/image';
+import { deleteFile, saveFile } from '../../shared/storage';
 import AppError from '../errors/AppError';
-import chalk from 'chalk';
 
-//  File validators with folders
-export const fileValidators = {
-  images: { validator: /^image\//, folder: 'images' },
-  videos: { validator: /^video\//, folder: 'videos' },
-  audios: { validator: /^audio\//, folder: 'audios' },
-  documents: { validator: /(pdf|word|excel|text)/, folder: 'docs' },
-  any: { validator: /.*/, folder: 'others' },
-};
+const DEFAULT_MAX_SIZE = 5 * 1024 * 1024;
 
-export const fileTypes = Object.keys(
-  fileValidators,
-) as (keyof typeof fileValidators)[];
+/**
+ * Allowed extensions per category, matched against the file CONTENT. The
+ * client's file name and MIME type are never trusted. Images are not listed
+ * because they are re-encoded instead (see shared/image.ts).
+ */
+const ALLOWED = {
+  videos: { folder: 'videos', extensions: ['mp4', 'webm', 'mov'] },
+  audios: { folder: 'audios', extensions: ['mp3', 'm4a', 'wav', 'ogg'] },
+  documents: { folder: 'docs', extensions: ['pdf', 'docx', 'xlsx'] },
+} as const;
 
 interface UploadFields {
   [field: string]: {
-    default?: string | string[] | null;
+    fileType: 'images' | keyof typeof ALLOWED;
     maxCount?: number;
-    size?: number; // in bytes
-    fileType: (typeof fileTypes)[number];
+    /** Bytes. Files are buffered in memory, so keep this modest. */
+    size?: number;
   };
 }
 
-/**
- * Ensure upload folder exists
- */
-const ensureDir = async (dir: string) => {
-  if (!fsSync.existsSync(dir)) {
-    await fs.mkdir(dir, { recursive: true });
-  }
-};
-
-/**
- * Universal file uploader middleware
- */
-const fileUploader = (fields: UploadFields) =>
-  catchAsync(async (req, res, next) => {
-    try {
-      await new Promise<void>((resolve, reject) =>
-        upload(fields)(req, res, err => (err ? reject(err) : resolve())),
-      );
-
-      const files = req.files as { [field: string]: Express.Multer.File[] };
-
-      Object.keys(fields).forEach(field => {
-        if (files?.[field]?.length) {
-          const uploadedFiles = files[field].map(
-            file => `/${getFolderByMime(file.mimetype)}/${file.filename}`, //  Local path with folder
-          );
-
-          req.body[field] =
-            (fields[field]?.maxCount || 1) > 1
-              ? uploadedFiles
-              : uploadedFiles[0];
-        } else {
-          req.body[field] = fields[field].default;
-        }
-      });
-    } catch (error) {
-      errorLogger.error(error);
-
-      Object.keys(fields).forEach(field => {
-        req.body[field] = fields[field].default;
-      });
-    } finally {
-      if (req.body?.data) {
-        Object.assign(req.body, JSON.parse(req.body.data));
-        delete req.body.data;
-      }
-
-      next();
-    }
-  });
-
-export default fileUploader;
-
-/**
- * Universal file retriever (local)
- */
-export const fileRetriever = catchAsync(async (req, res) => {
-  const filename = req.params.filename.replace(/[^\w.-]/g, '');
-  const type = req.params.type || 'others';
-  const filePath = path.join(process.cwd(), 'uploads', type, filename);
-
-  try {
-    await fs.access(filePath); // ✅ Check file exists
-    res.sendFile(filePath);
-  } catch {
-    throw new AppError(statusCodes.NOT_FOUND, 'File not found');
-  }
-});
-
-/**
- * Delete file from local storage
- */
-export const deleteFile = async (filename: string) => {
-  filename = path.basename(filename);
-  const filePath = path.join(process.cwd(), 'uploads', filename);
-
-  try {
-    await fs.unlink(filePath);
-    logger.info(chalk.green(`✔ file '${filename}' deleted successfully!`));
-  } catch (error: any) {
-    errorLogger.error(
-      chalk.red(`❌ file '${filename}' not deleted!`),
-      error?.stack ?? error,
+const store = async (
+  file: Express.Multer.File,
+  rule: UploadFields[string],
+): Promise<string> => {
+  if (file.size > (rule.size ?? DEFAULT_MAX_SIZE)) {
+    throw new AppError(
+      statusCodes.REQUEST_TOO_LONG,
+      `${file.fieldname} is too large`,
     );
   }
+  if (rule.fileType === 'images') return saveImage(file.buffer);
+
+  const { folder, extensions } = ALLOWED[rule.fileType];
+  const detected = await fileTypeFromBuffer(file.buffer);
+  if (!detected || !(extensions as readonly string[]).includes(detected.ext)) {
+    throw new AppError(
+      statusCodes.BAD_REQUEST,
+      `${file.fieldname} must be one of: ${extensions.join(', ')}`,
+    );
+  }
+  return saveFile(folder, detected.ext, file.buffer);
 };
 
-//  Helper: get folder by MIME type
-
-const getFolderByMime = (mime: string): string => {
-  mime = mime.toLowerCase();
-  const matched = Object.values(fileValidators).find(v =>
-    v.validator.test(mime),
-  );
-  return matched?.folder || 'others';
-};
-
-// Local storage config
-const storage = multer.diskStorage({
-  destination: async (req, file, cb) => {
-    const folder = getFolderByMime(file.mimetype);
-    const dir = path.join(process.cwd(), 'uploads', folder);
-
-    try {
-      await ensureDir(dir); // auto-create if missing
-      cb(null, dir);
-    } catch (err) {
-      cb(err as Error, dir);
-    }
-  },
-  filename: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const name = file.originalname
-      .replace(/\..+$/, '')
-      .replace(/[^\w]+/g, '-')
-      .toLowerCase();
-    cb(null, `${name}-${Date.now()}${ext}`);
-  },
-});
-
-const fileFilter =
-  (fields: UploadFields) =>
-  (_: any, file: Express.Multer.File, cb: FileFilterCallback) => {
-    const fieldType = Object.keys(fields)
-      .find(f => file.fieldname === f)
-      ?.toLowerCase();
-    const fileType = fields[fieldType!]?.fileType;
-
-    const mime = file.mimetype.toLowerCase();
-
-    if (fileValidators[fileType]?.validator.test(mime)) return cb(null, true);
-
-    cb(
-      new AppError(
-        statusCodes.BAD_REQUEST,
-        `${file.originalname} is not a valid ${fileType} file`,
+/**
+ * Parses multipart/form-data and stores the files. Place it AFTER auth() so
+ * that anonymous clients cannot fill the disk.
+ *
+ * Stored paths go to `res.locals.files[field]` (string, or string[] when
+ * maxCount > 1), separate from the client-controlled body. If the response is
+ * an error, the stored files are removed again.
+ */
+const fileUploader = (fields: UploadFields): RequestHandler => {
+  const parse = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: Math.max(
+        ...Object.values(fields).map(rule => rule.size ?? DEFAULT_MAX_SIZE),
       ),
-    );
-  };
-
-const upload = (fields: UploadFields) => {
-  const maxSize = Math.max(
-    ...Object.values(fields).map(f => f.size || 5 * 1024 * 1024),
-  );
-
-  return multer({
-    storage,
-    fileFilter: fileFilter(fields),
-    limits: { fileSize: maxSize }, // ✅ dynamic limit
+      files: Object.values(fields).reduce(
+        (total, rule) => total + (rule.maxCount ?? 1),
+        0,
+      ),
+      fields: 50,
+      fieldSize: 100 * 1024,
+    },
   }).fields(
-    Object.keys(fields).map(field => ({
-      name: field,
-      maxCount: fields[field].maxCount || undefined,
+    Object.entries(fields).map(([name, rule]) => ({
+      name,
+      maxCount: rule.maxCount ?? 1,
     })),
   );
+
+  return async (req, res, next) => {
+    await promisify(parse)(req, res);
+
+    // Supports clients that send their JSON in a single `data` form field.
+    if (typeof req.body?.data === 'string') {
+      const { data, ...rest } = req.body;
+      try {
+        req.body = { ...rest, ...JSON.parse(data) };
+      } catch {
+        throw new AppError(
+          statusCodes.BAD_REQUEST,
+          'The "data" field must be valid JSON',
+        );
+      }
+    }
+
+    const stored: string[] = [];
+    res.on('finish', () => {
+      if (res.statusCode >= 400) void Promise.all(stored.map(deleteFile));
+    });
+
+    const uploads = (req.files ?? {}) as Record<string, Express.Multer.File[]>;
+    res.locals.files = {};
+
+    for (const [field, rule] of Object.entries(fields)) {
+      const paths: string[] = [];
+      for (const file of uploads[field] ?? []) {
+        const storedPath = await store(file, rule);
+        stored.push(storedPath);
+        paths.push(storedPath);
+      }
+      if (paths.length) {
+        res.locals.files[field] = (rule.maxCount ?? 1) > 1 ? paths : paths[0];
+      }
+    }
+    next();
+  };
 };
+
+export default fileUploader;

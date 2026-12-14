@@ -1,19 +1,9 @@
-/* eslint-disable no-unused-vars */
-
-import { NextFunction, Request, Response } from 'express';
+import { RequestHandler } from 'express';
 import statusCodes from 'http-status-codes';
+import AppError from '../errors/AppError';
 
-const notFoundRoute = (
-  req: Request,
-  res: Response,
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  next: NextFunction,
-) => {
-  return res.status(statusCodes.NOT_FOUND).json({
-    success: false,
-    message: 'API not found',
-    error: '',
-  });
+const notFoundRoute: RequestHandler = () => {
+  throw new AppError(statusCodes.NOT_FOUND, 'API not found');
 };
 
 export default notFoundRoute;

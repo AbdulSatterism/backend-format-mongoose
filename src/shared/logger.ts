@@ -1,67 +1,40 @@
-/* eslint-disable @typescript-eslint/no-var-requires */
-/* eslint-disable no-undef */
-import path from 'path';
-import DailyRotateFile from 'winston-daily-rotate-file';
-const { createLogger, format, transports } = require('winston');
-const { combine, timestamp, label, printf } = format;
+import pino from 'pino';
+import config from '../config';
 
-const myFormat = printf(
-  ({
-    level,
-    message,
-    label,
-    timestamp,
-  }: {
-    level: string;
-    message: string;
-    label: string;
-    timestamp: Date;
-  }) => {
-    const date = new Date(timestamp);
-    const hour = date.getHours();
-    const minutes = date.getMinutes();
-    const seconds = date.getSeconds();
-
-    return `${date.toDateString()} ${hour}:${minutes}:${seconds} [${label}] ${level}: ${message}`;
+/**
+ * Structured JSON logs on stdout (pretty-printed in development).
+ * Usage: logger.info({ userId }, 'message') / logger.error({ err }, 'message')
+ */
+export const logger = pino({
+  name: config.app_name,
+  level: config.log_level,
+  serializers: {
+    err: (err: Error) => {
+      const safe = pino.stdSerializers.err(err);
+      // Stripe errors carry whole request bodies in these properties.
+      for (const key of ['payload', 'header', 'raw']) delete safe[key];
+      return safe;
+    },
   },
-);
-
-const logger = createLogger({
-  level: 'info',
-  format: combine(label({ label: 'abdul-satter' }), timestamp(), myFormat),
-  transports: [
-    new transports.Console(),
-    new DailyRotateFile({
-      filename: path.join(
-        process.cwd(),
-        'winston',
-        'success',
-        '%DATE%-success.log',
-      ),
-      datePattern: 'DD-MM-YYYY-HH',
-      maxSize: '20m',
-      maxFiles: '1d',
-    }),
-  ],
+  redact: {
+    paths: [
+      'password',
+      '*.password',
+      'token',
+      '*.token',
+      'access_token',
+      '*.access_token',
+      'refresh_token',
+      '*.refresh_token',
+      'one_time_code',
+      '*.one_time_code',
+      'req.headers.authorization',
+      'req.headers.cookie',
+    ],
+    censor: '[REDACTED]',
+  },
+  transport:
+    config.node_env === 'development'
+      ? { target: 'pino-pretty', options: { singleLine: true } }
+      : undefined,
 });
-
-const errorLogger = createLogger({
-  level: 'error',
-  format: combine(label({ label: 'abdul-satter' }), timestamp(), myFormat),
-  transports: [
-    new transports.Console(),
-    new DailyRotateFile({
-      filename: path.join(
-        process.cwd(),
-        'winston',
-        'error',
-        '%DATE%-error.log',
-      ),
-      datePattern: 'DD-MM-YYYY-HH',
-      maxSize: '20m',
-      maxFiles: '1d',
-    }),
-  ],
-});
-
-export { errorLogger, logger };

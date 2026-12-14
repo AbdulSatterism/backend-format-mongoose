@@ -1,154 +1,116 @@
-/* eslint-disable no-undef */
-/* eslint-disable @typescript-eslint/no-explicit-any */
-/* eslint-disable no-unused-vars */
 import statusCodes from 'http-status-codes';
-import { JwtPayload } from 'jsonwebtoken';
-import { USER_ROLES } from '../../../enums/user';
-import { emailHelper } from '../../../helpers/emailHelper';
-import { emailTemplate } from '../../../shared/emailTemplate';
-import generateOTP from '../../../util/generateOTP';
-
-import { IUser } from './user.interface';
-import { User } from './user.model';
-import unlinkFile from '../../../shared/unlinkFile';
+import { HydratedDocument, trusted } from 'mongoose';
+import { logger } from '../../../shared/logger';
+import { deleteFile } from '../../../shared/storage';
+import { ListQuery, paginate } from '../../builder/paginate';
 import AppError from '../../errors/AppError';
+import { sendOtp } from '../auth/otp.service';
+import type { IUser } from './user.interface';
+import { User } from './user.model';
 
-const createUserFromDb = async (payload: IUser) => {
-  payload.role = USER_ROLES.USER;
-  const result = await User.create(payload);
+/** Fields that an admin sees in lists. */
+const ADMIN_FIELDS =
+  'name email phone role gender image verified is_deleted created_at updated_at subscription';
+/** Fields that any logged-in user may see about someone else. */
+const PUBLIC_FIELDS = 'name image';
 
-  if (!result) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Failed to create user');
+/**
+ * Signing up again replaces an unverified account's credentials. Otherwise an
+ * attacker could register someone's email first, wait for the owner to verify
+ * it, and then log in with the password they chose.
+ *
+ * The password changes only together with a new code, which invalidates the
+ * previous code. So a code always confirms the password it was sent for.
+ */
+const restartSignup = async (
+  user: HydratedDocument<IUser>,
+  payload: Pick<IUser, 'email' | 'password' | 'name'>,
+) => {
+  if (!(await sendOtp(user, 'verify'))) {
+    throw new AppError(
+      statusCodes.TOO_MANY_REQUESTS,
+      'We already sent a code to this email. Please wait before trying again',
+    );
   }
+  user.set({
+    ...payload,
+    google_id: undefined,
+    facebook_id: undefined,
+    apple_id: undefined,
+  });
+  await user.save();
+};
 
-  const otp = generateOTP();
-  const emailValues = {
-    name: result.name || 'User',
-    otp,
-    email: result.email,
-  };
+const createUser = async (
+  payload: Pick<IUser, 'email' | 'password' | 'name'>,
+) => {
+  const existing = await User.findOne({ email: payload.email });
+  if (existing?.verified || existing?.is_deleted) {
+    throw new AppError(statusCodes.CONFLICT, 'Email already used');
+  }
+  if (existing) return restartSignup(existing, payload);
 
-  const accountEmailTemplate = emailTemplate.createAccount(emailValues);
-  emailHelper.sendEmail(accountEmailTemplate);
+  const user = await User.create(payload);
 
-  // Update user with authentication details
-  const authentication = {
-    one_time_code: otp,
-    expire_at: new Date(Date.now() + 20 * 60000),
-  };
-  const updatedUser = await User.findOneAndUpdate(
-    { _id: result._id },
-    { $set: { authentication } },
+  // The account exists now. If the queue is down, the user can still ask for
+  // a new code, so do not fail the signup.
+  await sendOtp(user, 'verify').catch(err =>
+    logger.error({ err, userId: user._id }, 'Could not send signup code'),
   );
-  if (!updatedUser) {
-    throw new AppError(statusCodes.NOT_FOUND, 'User not found for update');
-  }
-
-  return result;
 };
 
-const getAllUsers = async (query: Record<string, unknown>) => {
-  const { page, limit } = query;
-  const pages = parseInt(page as string) || 1;
-  const size = parseInt(limit as string) || 10;
-  const skip = (pages - 1) * size;
+const getAllUsers = (query: ListQuery) =>
+  paginate(User, query, {
+    searchable: ['name', 'email'],
+    select: ADMIN_FIELDS,
+  });
 
-  const [result, total_data] = await Promise.all([
-    User.find().sort({ created_at: -1 }).skip(skip).limit(size).lean(),
-    User.countDocuments(),
-  ]);
-
-  const total_data_page = Math.ceil(total_data / size);
-
-  return {
-    data: result,
-    meta: {
-      page: pages,
-      limit: size,
-      total_data_page,
-      total_data,
-    },
-  };
+const getUserById = async (id: string) => {
+  const user = await User.findById(id);
+  if (!user) throw new AppError(statusCodes.NOT_FOUND, "User doesn't exist!");
+  return user;
 };
 
-const getUserProfileFromDB = async (
-  user: JwtPayload,
-): Promise<Partial<IUser>> => {
-  const { id } = user;
-  const isExistUser = await User.findById(id);
-  if (!isExistUser) {
-    throw new AppError(statusCodes.BAD_REQUEST, "User doesn't exist!");
-  }
-
-  return isExistUser;
-};
-
-const updateProfileToDB = async (
-  user: JwtPayload,
-  payload: Partial<IUser>,
-): Promise<Partial<IUser | null>> => {
-  const { id } = user;
-  const isExistUser = await User.isExistUserById(id);
-
-  if (!isExistUser) {
-    throw new AppError(statusCodes.BAD_REQUEST, "User doesn't exist!");
-  }
-
-  if (!isExistUser) {
-    throw new AppError(statusCodes.NOT_FOUND, 'Blog not found');
-  }
-
-  if (isExistUser.is_deleted) {
+const updateProfile = async (
+  userId: string,
+  changes: Partial<Pick<IUser, 'name' | 'phone' | 'gender' | 'image'>>,
+) => {
+  const user = await getUserById(userId);
+  if (user.is_deleted) {
     throw new AppError(
       statusCodes.BAD_REQUEST,
       'Your account has been deleted',
     );
   }
-
-  if (!isExistUser.verified) {
+  if (!user.verified) {
     throw new AppError(
       statusCodes.BAD_REQUEST,
       'Please verify your account first',
     );
   }
 
-  if (payload.image && isExistUser.image) {
-    unlinkFile(isExistUser.image);
-  }
-
-  const updateDoc = await User.findOneAndUpdate({ _id: id }, payload, {
-    new: true,
-  });
-
-  return updateDoc;
+  const previousImage = user.image;
+  user.set(changes);
+  await user.save();
+  if (changes.image) await deleteFile(previousImage);
+  return user;
 };
 
-const getSingleUser = async (id: string): Promise<IUser | null> => {
-  const result = await User.findById(id);
-  return result;
-};
-
-// search user by phone
-const searchUserByPhone = async (searchTerm: string, userId: string) => {
-  let result;
-
-  if (searchTerm) {
-    result = await User.find({
-      phone: { $regex: searchTerm, $options: 'i' },
-      _id: { $ne: userId },
-    });
-  } else {
-    result = await User.find({ _id: { $ne: userId } }).limit(10);
-  }
-
-  return result;
-};
+/** Exact match only, so the endpoint cannot be used to list phone numbers. */
+const searchByPhone = (phone: string, userId: string) =>
+  User.find({
+    phone,
+    _id: trusted({ $ne: userId }),
+    is_deleted: trusted({ $ne: true }),
+  })
+    .select(PUBLIC_FIELDS)
+    .limit(10)
+    .lean();
 
 export const UserService = {
-  createUserFromDb,
-  getUserProfileFromDB,
-  updateProfileToDB,
-  getSingleUser,
-  searchUserByPhone,
+  createUser,
   getAllUsers,
+  getUserById,
+  updateProfile,
+  searchByPhone,
 };

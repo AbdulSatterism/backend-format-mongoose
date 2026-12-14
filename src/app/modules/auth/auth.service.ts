@@ -1,251 +1,148 @@
-/* eslint-disable @typescript-eslint/no-unused-vars */
-/* eslint-disable no-unused-vars */
-/* eslint-disable @typescript-eslint/no-explicit-any */
 import bcrypt from 'bcrypt';
-import { JwtPayload, Secret } from 'jsonwebtoken';
-import config from '../../../config';
-import { emailHelper } from '../../../helpers/emailHelper';
-import { jwtHelper } from '../../../helpers/jwtHelper';
-import { emailTemplate } from '../../../shared/emailTemplate';
-import {
-  IAuthResetPassword,
-  IChangePassword,
-  ILoginData,
-  IVerifyEmail,
-} from '../../../types/auth';
-// import cryptoToken from '../../../util/cryptoToken';
-import generateOTP from '../../../util/generateOTP';
-
-import { User } from '../user/user.model';
-import { ResetToken } from '../resetToken/resetToken.model';
-import AppError from '../../errors/AppError';
-import unlinkFile from '../../../shared/unlinkFile';
-import { downloadImage, facebookToken } from './auth.lib';
-import { verifyAppleToken } from '../../../helpers/appleHelper';
+import { randomUUID } from 'crypto';
 import statusCodes from 'http-status-codes';
+import type { HydratedDocument } from 'mongoose';
+import config from '../../../config';
+import { USER_ROLES } from '../../../enums/user';
+import { disconnectUser } from '../../../infra/socket';
+import { saveImage } from '../../../shared/image';
+import { logger } from '../../../shared/logger';
+import { deleteFile } from '../../../shared/storage';
+import AppError from '../../errors/AppError';
+import { SubscriptionService } from '../subscription/subscription.services';
+import type { IUser } from '../user/user.interface';
+import { User } from '../user/user.model';
+import { downloadImage, ProviderProfile } from './auth.lib';
+import {
+  consumeOtp,
+  consumeResetToken,
+  createResetToken,
+  sendOtp,
+} from './otp.service';
+import {
+  AuthUser,
+  createSession,
+  revokeAllSessions,
+  rotateSession,
+} from './session.service';
 
-//login
-const loginUserFromDB = async (payload: ILoginData) => {
-  const { email, password } = payload;
-  const isExistUser = await User.findOne({ email }).select('+password');
-  if (!isExistUser) {
-    throw new AppError(statusCodes.NOT_FOUND, "User doesn't exist!");
-  }
+type UserDocument = HydratedDocument<IUser>;
 
-  //check match password
-  if (password && !User.isMatchPassword(password, isExistUser.password)) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Password is incorrect!');
-  }
+/** Compared when the account has no password, so timing reveals nothing. */
+const decoyHash = bcrypt.hash(randomUUID(), config.bcrypt_salt_rounds);
 
-  const tokenPayload = {
-    id: isExistUser._id,
-    role: isExistUser.role,
-    email: isExistUser.email,
-  };
-
-  //create access token
-  const access_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwt_secret as Secret,
-    config.jwt.jwt_expire_in as string,
-  );
-
-  //create refresh token
-  const refresh_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwtRefreshSecret as Secret,
-    config.jwt.jwtRefreshExpiresIn as string,
-  );
-
-  // send user data without password
-  const { password: _, ...userWithoutPassword } = isExistUser.toObject();
-
-  return { user: userWithoutPassword, access_token, refresh_token };
+const openSession = async (user: UserDocument) => {
+  const tokens = await createSession(user);
+  return { user: user.toJSON(), ...tokens };
 };
 
-//forget password
-const forgetPasswordToDB = async (email: string) => {
-  const isExistUser = await User.isExistUserByEmail(email);
-  if (!isExistUser) {
-    throw new AppError(statusCodes.BAD_REQUEST, "User doesn't exist!");
-  }
-
-  //send mail
-  const otp = generateOTP();
-  const value = {
-    otp,
-    email: isExistUser.email,
-  };
-  const forgetPassword = emailTemplate.resetPassword(value);
-  emailHelper.sendEmail(forgetPassword);
-
-  //save to DB
-  const authentication = {
-    one_time_code: otp,
-    expire_at: new Date(Date.now() + 20 * 60000),
-  };
-  await User.findOneAndUpdate({ email }, { $set: { authentication } });
+const revokeEverywhere = async (userId: string, exceptSid?: string) => {
+  await revokeAllSessions(userId, exceptSid);
+  disconnectUser(userId);
 };
 
-const verifyEmailToDB = async (payload: IVerifyEmail) => {
-  const { email, one_time_code } = payload;
-
-  const isExistUser = await User.findOne({ email }).select('+authentication');
-  if (!isExistUser) {
-    throw new AppError(statusCodes.BAD_REQUEST, "User doesn't exist!");
-  }
-
-  if (!one_time_code) {
-    throw new AppError(
-      statusCodes.BAD_REQUEST,
-      'Please give the otp, check your email we send a code',
-    );
-  }
-
-  // console.log(isExistUser.authentication?.one_time_code, { payload });
-  if (isExistUser.authentication?.one_time_code !== one_time_code) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'You provided wrong otp');
-  }
-
-  const date = new Date();
-  if (date > isExistUser.authentication?.expire_at) {
-    throw new AppError(
-      statusCodes.BAD_REQUEST,
-      'Otp already expired, Please try again',
-    );
-  }
-
-  const tokenPayload = {
-    id: isExistUser._id,
-    role: isExistUser.role,
-    email: isExistUser.email,
-  };
-
-  //create access token
-  const access_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwt_secret as Secret,
-    config.jwt.jwt_expire_in as string,
-  );
-
-  //create refresh token
-  const refresh_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwtRefreshSecret as Secret,
-    config.jwt.jwtRefreshExpiresIn as string,
-  );
-
-  let message;
-  let data;
-
-  const user = await User.findById(isExistUser._id);
-
-  if (!isExistUser.verified) {
-    await User.findOneAndUpdate(
-      { _id: isExistUser._id },
-      {
-        verified: true,
-        authentication: { one_time_code: null, expire_at: null },
-      },
-    );
-    message = 'Your email has been successfully verified.';
-    data = { user, access_token, refresh_token };
-  } else {
-    await User.findOneAndUpdate(
-      { _id: isExistUser._id },
-      {
-        authentication: {
-          is_reset_password: true,
-          one_time_code: null,
-          expire_at: null,
-        },
-      },
-    );
-
-    // const createToken = cryptoToken();
-    await ResetToken.create({
-      user: isExistUser._id,
-      token: access_token,
-      expire_at: new Date(Date.now() + 20 * 60000),
-    });
-
-    message = 'Verification Successful';
-    data = { user, access_token, refresh_token };
-  }
-
-  return { data, message };
+/**
+ * Whoever linked a provider to an unverified account never proved that they own
+ * its email. Call this when the real owner arrives by another route, or the
+ * first person would keep access.
+ */
+const unlinkProviders = (user: UserDocument) => {
+  user.google_id = undefined;
+  user.facebook_id = undefined;
+  user.apple_id = undefined;
 };
 
-const resetPasswordToDB = async (
-  token: string,
-  payload: IAuthResetPassword,
-) => {
-  const { newPassword } = payload;
-
-  //isExist token
-  const isExistToken = await ResetToken.isExistToken(token);
-
-  if (!isExistToken) {
-    throw new AppError(statusCodes.UNAUTHORIZED, 'You are not authorized');
-  }
-
-  //user permission check
-  const isExistUser = await User.findById(isExistToken.user).select(
-    '+authentication',
+const login = async (email: string, password: string) => {
+  const user = await User.findOne({ email }).select('+password');
+  const matches = await bcrypt.compare(
+    password,
+    user?.password ?? (await decoyHash),
   );
-  if (!isExistUser?.authentication?.is_reset_password) {
+  if (!user?.password || !matches || user.is_deleted) {
     throw new AppError(
       statusCodes.UNAUTHORIZED,
-      "You don't have permission to change the password. Please click again to 'Forgot Password'",
+      'Email or password is incorrect',
     );
   }
-
-  //validity check
-  const isValid = await ResetToken.isExpireToken(token);
-  if (!isValid) {
+  if (!user.verified) {
     throw new AppError(
-      statusCodes.BAD_REQUEST,
-      'Token expired, Please click again to the forget password',
+      statusCodes.FORBIDDEN,
+      'Please verify your email before logging in',
     );
   }
-
-  const hashPassword = await bcrypt.hash(
-    newPassword,
-    Number(config.bcrypt_salt_rounds),
-  );
-
-  const updateData = {
-    password: hashPassword,
-    authentication: {
-      is_reset_password: false,
-    },
-  };
-
-  await User.findOneAndUpdate({ _id: isExistToken.user }, updateData, {
-    new: true,
-  });
+  return openSession(user);
 };
 
-const changePasswordToDB = async (
-  user: JwtPayload,
-  payload: IChangePassword,
-) => {
-  const { currentPassword, newPassword } = payload;
+/** Silent when the account does not exist, so emails cannot be enumerated. */
+const forgotPassword = async (email: string) => {
+  const user = await User.findOne({ email });
+  if (user && !user.is_deleted) await sendOtp(user, 'reset');
+};
 
-  const isExistUser = await User.findById(user.id).select('+password');
-  if (!isExistUser) {
-    throw new AppError(statusCodes.BAD_REQUEST, "User doesn't exist!");
+const resendVerification = async (email: string) => {
+  const user = await User.findOne({ email });
+  if (user && !user.is_deleted && !user.verified) await sendOtp(user, 'verify');
+};
+
+/**
+ * One endpoint for both codes. A signup code logs the user in. A password-reset
+ * code returns only a `reset_token`, which can do nothing but set a password.
+ */
+const verifyOtp = async (email: string, code: string, client: string) => {
+  const purpose = await consumeOtp(email, code, client);
+  const user = purpose && (await User.findOne({ email }));
+  if (!user || user.is_deleted) {
+    throw new AppError(statusCodes.BAD_REQUEST, 'Invalid or expired code');
   }
 
-  //current password match
-  if (
-    currentPassword &&
-    !User.isMatchPassword(currentPassword, isExistUser.password)
-  ) {
+  if (purpose === 'reset') {
+    return {
+      message: 'Verification Successful',
+      data: { reset_token: await createResetToken(String(user._id)) },
+    };
+  }
+
+  user.verified = true;
+  await user.save();
+  return {
+    message: 'Your email has been successfully verified.',
+    data: await openSession(user),
+  };
+};
+
+const resetPassword = async (resetToken: string, newPassword: string) => {
+  const userId = await consumeResetToken(resetToken);
+  const user = userId && (await User.findById(userId));
+  if (!user || user.is_deleted) {
+    throw new AppError(
+      statusCodes.UNAUTHORIZED,
+      'Invalid or expired reset token. Please request a new code',
+    );
+  }
+
+  if (!user.verified) unlinkProviders(user);
+  user.password = newPassword; // hashed by the model
+  user.verified = true; // the emailed code proved ownership
+  await user.save();
+  await revokeEverywhere(String(user._id));
+};
+
+const changePassword = async (
+  auth: AuthUser,
+  currentPassword: string,
+  newPassword: string,
+) => {
+  const user = await User.findById(auth.id).select('+password');
+  if (!user) throw new AppError(statusCodes.NOT_FOUND, "User doesn't exist!");
+  if (!user.password) {
+    throw new AppError(
+      statusCodes.BAD_REQUEST,
+      'This account has no password yet. Use "forgot password" to set one',
+    );
+  }
+  if (!(await bcrypt.compare(currentPassword, user.password))) {
     throw new AppError(statusCodes.BAD_REQUEST, 'Password is incorrect');
   }
-
-  //newPassword and current password
   if (currentPassword === newPassword) {
     throw new AppError(
       statusCodes.BAD_REQUEST,
@@ -253,388 +150,115 @@ const changePasswordToDB = async (
     );
   }
 
-  //hash password
-  const hashPassword = await bcrypt.hash(
-    newPassword,
-    Number(config.bcrypt_salt_rounds),
-  );
-
-  const updateData = {
-    password: hashPassword,
-  };
-  await User.findOneAndUpdate({ _id: user.id }, updateData, { new: true });
+  user.password = newPassword;
+  await user.save();
+  await revokeEverywhere(auth.id, auth.sid);
 };
 
-const deleteAccountToDB = async (user: JwtPayload) => {
-  const result = await User.findByIdAndDelete(user?.id);
-  if (!result) {
-    throw new AppError(statusCodes.NOT_FOUND, 'No User found');
-  }
+const deleteAccount = async (auth: AuthUser) => {
+  const user = await User.findById(auth.id);
+  if (!user) throw new AppError(statusCodes.NOT_FOUND, 'No User found');
 
-  return result;
+  // First, and fatal if it fails: never keep billing a deleted customer.
+  await SubscriptionService.cancelForDeletedUser(user);
+  await user.deleteOne();
+  await revokeEverywhere(auth.id);
+  await deleteFile(user.image);
 };
 
-const newaccess_tokenToUser = async (token: string) => {
-  // Check if the token is provided
-  if (!token) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Token is required!');
+const refresh = (refreshToken: string) =>
+  rotateSession(refreshToken, async userId => {
+    const user = await User.findById(userId);
+    return user && !user.is_deleted ? user : null;
+  });
+
+/* ------------------------------ social login ------------------------------ */
+
+const providerImage = async ({ provider, image }: ProviderProfile) => {
+  if (!image) return '';
+  if (provider === 'google_id') return image; // stable public URL
+  try {
+    return await saveImage(await downloadImage(image));
+  } catch (err) {
+    logger.warn({ err, provider }, 'Could not copy the profile picture');
+    return '';
   }
-
-  const verifyUser = jwtHelper.verifyToken(
-    token,
-    config.jwt.jwtRefreshSecret as Secret,
-  );
-
-  const isExistUser = await User.findById(verifyUser?.id);
-  if (!isExistUser) {
-    throw new AppError(statusCodes.UNAUTHORIZED, 'Unauthorized access');
-  }
-
-  //create token
-  const access_token = jwtHelper.createToken(
-    { id: isExistUser._id, role: isExistUser.role, email: isExistUser.email },
-    config.jwt.jwt_secret as Secret,
-    config.jwt.jwt_expire_in as string,
-  );
-
-  return { access_token };
 };
 
-const resendVerificationEmailToDB = async (email: string) => {
-  // Find the user by ID
-  const existingUser: any = await User.findOne({ email: email }).lean();
+const findOrCreateSocialUser = async (
+  profile: ProviderProfile,
+): Promise<UserDocument> => {
+  const { provider, id, emailVerified, name } = profile;
+  const email = profile.email?.toLowerCase();
 
-  if (!existingUser) {
+  // The provider's user id is the identity. Emails can change hands.
+  const known = await User.findOne({ [provider]: id });
+  if (known) return known;
+
+  if (!email) {
     throw new AppError(
-      statusCodes.NOT_FOUND,
-      'User with this email does not exist!',
+      statusCodes.BAD_REQUEST,
+      'The provider did not share an email address',
     );
   }
 
-  if (existingUser?.isVerified) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'User is already verified!');
-  }
-
-  // Generate OTP and prepare email
-  const otp = generateOTP();
-  const emailValues = {
-    name: existingUser.name,
-    otp,
-    email: existingUser.email,
-  };
-  const accountEmailTemplate = emailTemplate.createAccount(emailValues);
-  emailHelper.sendEmail(accountEmailTemplate);
-
-  // Update user with authentication details
-  const authentication = {
-    one_time_code: otp,
-    expire_at: new Date(Date.now() + 20 * 60000),
-  };
-
-  await User.findOneAndUpdate(
-    { email: email },
-    { $set: { authentication } },
-    { new: true },
-  );
-};
-
-//! login with google
-
-interface IGoogleLoginPayload {
-  email: string;
-  name: string;
-  image?: string;
-  uid: string;
-}
-
-const googleLogin = async (payload: IGoogleLoginPayload) => {
-  const { email, name, image, uid } = payload;
-
-  if (!email || !uid) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Email and UID are required');
-  }
-
-  // Check if user exists by email
-  let user = await User.findOne({ email });
-
-  if (user?.image && image) {
-    unlinkFile(user?.image);
-  }
-
-  if (!user) {
-    // Create new user if doesn't exist
-    user = await User.create({
+  const existing = await User.findOne({ email });
+  if (!existing) {
+    return User.create({
       email,
-      name,
-      image: image || '',
-      google_id: uid,
-      role: 'USER',
-      verified: true, // Google accounts are pre-verified
+      name: name ?? '',
+      image: await providerImage(profile),
+      [provider]: id,
+      role: USER_ROLES.USER,
+      verified: emailVerified,
     });
-  } else if (!user.google_id) {
-    // Update existing user with Google ID if they haven't logged in with Google before
-    user = await User.findByIdAndUpdate(
-      user._id,
-      {
-        google_id: uid,
-        verified: true,
-        image: image || user.image, // Keep existing image if no new image provided
-      },
-      { new: true },
-    );
   }
 
-  if (!user) {
+  if (!emailVerified) {
     throw new AppError(
-      statusCodes.INTERNAL_SERVER_ERROR,
-      'Failed to create or update user',
+      statusCodes.CONFLICT,
+      'An account with this email already exists. Log in with your original method',
     );
   }
 
-  // Generate tokens for authentication
-  const tokenPayload = {
-    id: user._id,
-    email: user.email,
-    role: user.role,
-  };
-
-  const access_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwt_secret as Secret,
-    config.jwt.jwt_expire_in as string,
-  );
-
-  const refresh_token = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwtRefreshSecret as Secret,
-    config.jwt.jwtRefreshExpiresIn as string,
-  );
-
-  // Remove sensitive data before sending response
-  const userObject: any = user.toObject();
-  delete userObject.password;
-  delete userObject.authentication;
-
-  return {
-    user: userObject,
-    access_token,
-    refresh_token,
-  };
+  if (!existing.verified) {
+    unlinkProviders(existing);
+    existing.password = undefined; // set by someone unproven, see above
+    existing.verified = true;
+    await revokeEverywhere(String(existing._id));
+  }
+  existing[provider] = id;
+  existing.name ||= name ?? '';
+  existing.image ||= await providerImage(profile);
+  await existing.save();
+  return existing;
 };
 
-const facebookLogin = async (payload: { token: string }) => {
-  if (!payload.token) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Facebook token is required');
+const socialLogin = async (profile: ProviderProfile) => {
+  const user = await findOrCreateSocialUser(profile);
+  if (user.is_deleted) {
+    throw new AppError(statusCodes.UNAUTHORIZED, 'This account was deleted');
   }
-
-  try {
-    const userData = await facebookToken(payload.token);
-
-    if (!userData?.email) {
-      throw new AppError(
-        statusCodes.BAD_REQUEST,
-        'Unable to get email from Facebook account',
-      );
-    }
-
-    // Download Facebook image and get local URL/path
-    let localImage = '';
-    if (userData.picture?.data?.url) {
-      localImage = await downloadImage(
-        userData.picture.data.url,
-        userData?.id || '',
-      );
-    }
-
-    const userFields = {
-      name: userData.name || '',
-      email: userData.email,
-      image: localImage || '',
-      facebook_id: userData.id,
-      role: 'USER' as const,
-      verified: true,
-    };
-
-    let user = await User.findOne({
-      $or: [{ email: userData.email }, { facebook_id: userData.id }],
-    });
-
-    if (user?.image && localImage) {
-      unlinkFile(user?.image);
-    }
-
-    if (!user) {
-      user = await User.create(userFields);
-    } else if (!user.facebook_id) {
-      user = await User.findByIdAndUpdate(
-        user._id,
-        {
-          ...userFields,
-          image: userFields.image || user.image,
-          name: userFields.name || user.name,
-        },
-        { new: true },
-      );
-    }
-
-    if (!user) {
-      throw new AppError(
-        statusCodes.INTERNAL_SERVER_ERROR,
-        'Failed to create or update user',
-      );
-    }
-
-    const tokenPayload = {
-      id: user._id,
-      email: user.email,
-      role: user.role,
-    };
-
-    const [access_token, refresh_token] = await Promise.all([
-      jwtHelper.createToken(
-        tokenPayload,
-        config.jwt.jwt_secret as Secret,
-        config.jwt.jwt_expire_in as string,
-      ),
-      jwtHelper.createToken(
-        tokenPayload,
-        config.jwt.jwtRefreshSecret as Secret,
-        config.jwt.jwtRefreshExpiresIn as string,
-      ),
-    ]);
-
-    const { password, authentication, ...userObject } = user.toObject();
-
-    return { user: userObject, access_token, refresh_token };
-  } catch (error) {
-    if (error instanceof AppError) throw error;
+  if (!user.verified) {
+    // The provider does not vouch for the email, so the user has to prove it.
+    await sendOtp(user, 'verify');
     throw new AppError(
-      statusCodes.INTERNAL_SERVER_ERROR,
-      'Error processing Facebook login',
+      statusCodes.FORBIDDEN,
+      'Please verify your email. We sent a code to it',
     );
   }
-};
-
-const appleLogin = async (payload: { token: string }) => {
-  if (!payload.token)
-    throw new AppError(statusCodes.BAD_REQUEST, 'Apple token is required');
-
-  try {
-    // Step 1 — Verify Apple ID token
-    const appleData = await verifyAppleToken(payload.token);
-
-    if (!appleData?.email) {
-      throw new AppError(
-        statusCodes.BAD_REQUEST,
-        'Unable to retrieve email from Apple account',
-      );
-    }
-
-    // Step 2 — Prepare user fields
-    const userFields = {
-      name: appleData.name || '',
-      email: appleData.email,
-      apple_id: appleData.sub,
-      role: 'USER' as const,
-      verified: true,
-    };
-
-    // Step 3 — Find or create user
-    let user = await User.findOne({
-      $or: [{ email: appleData.email }, { apple_id: appleData.sub }],
-    });
-
-    if (!user) {
-      user = await User.create(userFields);
-    } else if (!user.apple_id) {
-      user = await User.findByIdAndUpdate(
-        user._id,
-        { ...userFields, name: userFields.name || user.name },
-        { new: true },
-      );
-    }
-
-    if (!user) {
-      throw new AppError(
-        statusCodes.INTERNAL_SERVER_ERROR,
-        'Failed to create or update user',
-      );
-    }
-
-    // Step 4 — Generate access & refresh tokens
-    const tokenPayload = {
-      id: user._id,
-      email: user.email,
-      role: user.role,
-    };
-
-    const [access_token, refresh_token] = await Promise.all([
-      jwtHelper.createToken(
-        tokenPayload,
-        config.jwt.jwt_secret as Secret,
-        config.jwt.jwt_expire_in as string,
-      ),
-      jwtHelper.createToken(
-        tokenPayload,
-        config.jwt.jwtRefreshSecret as Secret,
-        config.jwt.jwtRefreshExpiresIn as string,
-      ),
-    ]);
-
-    // Step 5 — Prepare response
-    const { password, authentication, ...userObject } = user.toObject();
-    return { user: userObject, access_token, refresh_token };
-  } catch (error) {
-    if (error instanceof AppError) throw error;
-    throw new AppError(
-      statusCodes.INTERNAL_SERVER_ERROR,
-      'Error processing Apple login',
-    );
-  }
-};
-
-const accessToken = async (token: string) => {
-  // now check if the token is provided
-  if (!token) {
-    throw new AppError(statusCodes.BAD_REQUEST, 'Token is required!');
-  }
-
-  const verifyUser = jwtHelper.verifyToken(
-    token,
-    config.jwt.jwtRefreshSecret as Secret,
-  );
-
-  const isExistUser = await User.findById(verifyUser?.id);
-  if (!isExistUser) {
-    throw new AppError(statusCodes.UNAUTHORIZED, 'Unauthorized access');
-  }
-
-  const tokenPayload = {
-    id: isExistUser._id,
-    email: isExistUser.email,
-    role: isExistUser.role,
-  };
-
-  const accessToken = jwtHelper.createToken(
-    tokenPayload,
-    config.jwt.jwt_secret as Secret,
-    config.jwt.jwt_expire_in as string,
-  );
-
-  return { access_token: accessToken };
+  return openSession(user);
 };
 
 export const AuthService = {
-  verifyEmailToDB,
-  loginUserFromDB,
-  forgetPasswordToDB,
-  resetPasswordToDB,
-  changePasswordToDB,
-  deleteAccountToDB,
-  newaccess_tokenToUser,
-  resendVerificationEmailToDB,
-  googleLogin,
-  facebookLogin,
-  appleLogin,
-  accessToken,
+  login,
+  forgotPassword,
+  resendVerification,
+  verifyOtp,
+  resetPassword,
+  changePassword,
+  deleteAccount,
+  refresh,
+  revokeEverywhere,
+  socialLogin,
 };

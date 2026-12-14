@@ -1,51 +1,27 @@
-/* eslint-disable @typescript-eslint/no-explicit-any */
-import { NextFunction, Request, Response } from 'express';
+import { RequestHandler } from 'express';
 import statusCodes from 'http-status-codes';
-import { Secret } from 'jsonwebtoken';
-import config from '../../config';
-import { jwtHelper } from '../../helpers/jwtHelper';
+import type { USER_ROLES } from '../../enums/user';
 import AppError from '../errors/AppError';
+import { authenticateToken } from '../modules/auth/session.service';
 
-const auth = (...roles: string[]) => {
-  return async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      // Extracting token from authorization header
-      const tokenWithBearer = req.headers.authorization;
-      if (!tokenWithBearer || !tokenWithBearer.startsWith('Bearer ')) {
-        throw new AppError(statusCodes.UNAUTHORIZED, 'You are not authorized');
-      }
-
-      // Get the token
-      const token = tokenWithBearer.split(' ')[1];
-
-      // Verify the token using the jwtHelper
-      let decodedUser;
-      try {
-        decodedUser = jwtHelper.verifyToken(
-          token,
-          config.jwt.jwt_secret as Secret,
-        );
-      } catch (error) {
-        if ((error as any).name === 'TokenExpiredError') {
-          throw new AppError(statusCodes.UNAUTHORIZED, 'Token has expired');
-        }
-        throw error;
-      }
-
-      req.user = decodedUser;
-
-      if (roles.length && !roles.includes(decodedUser.role)) {
-        throw new AppError(
-          statusCodes.FORBIDDEN,
-          "You don't have permission to access this API",
-        );
-      }
-
-      next();
-    } catch (error) {
-      next(error);
+/** Requires a valid access token whose session has not been revoked. */
+const auth =
+  (...roles: USER_ROLES[]): RequestHandler =>
+  async (req, _res, next) => {
+    const [scheme, token] = req.headers.authorization?.split(' ') ?? [];
+    if (scheme !== 'Bearer' || !token) {
+      throw new AppError(statusCodes.UNAUTHORIZED, 'You are not authorized');
     }
+
+    req.user = await authenticateToken(token);
+
+    if (roles.length && !roles.includes(req.user.role)) {
+      throw new AppError(
+        statusCodes.FORBIDDEN,
+        "You don't have permission to access this API",
+      );
+    }
+    next();
   };
-};
 
 export default auth;

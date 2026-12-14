@@ -4,7 +4,7 @@ import { TErrorSource, TGenericErrorResponse } from '../interface';
 const handleZodError = (err: ZodError): TGenericErrorResponse => {
   const errorSources: TErrorSource = err.issues.map(issue => {
     return {
-      path: issue?.path[issue?.path.length - 1] as string,
+      path: String(issue.path.at(-1) ?? ''),
       message: issue.message,
     };
   });

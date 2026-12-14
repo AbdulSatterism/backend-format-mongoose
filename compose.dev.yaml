@@ -1,0 +1,14 @@
+# Development: databases in Docker, app on the host (`npm run infra:up`).
+# Publishes the ports on 127.0.0.1 only. Change the *_PORT values on conflict.
+services:
+  mongo:
+    ports: ["127.0.0.1:${MONGO_PORT:-27017}:27017"]
+    networks: [data, edge]
+  redis:
+    ports: ["127.0.0.1:${REDIS_PORT:-6379}:6379"]
+    networks: [data, edge]
+  rabbitmq:
+    ports:
+      - "127.0.0.1:${RABBITMQ_PORT:-5672}:5672"
+      - "127.0.0.1:${RABBITMQ_UI_PORT:-15672}:15672" # management UI
+    networks: [data, edge]
